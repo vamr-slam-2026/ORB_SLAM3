@@ -20,6 +20,8 @@
 #include<algorithm>
 #include<fstream>
 #include<chrono>
+#include<cstdlib>
+#include<iomanip>
 
 #include<opencv2/core/core.hpp>
 
@@ -53,6 +55,9 @@ int main(int argc, char **argv)
     // Vector for tracking time statistics
     vector<float> vTimesTrack;
     vTimesTrack.resize(nImages);
+
+    // Tracking state after each frame (Tracking::eTrackingState, 2 = OK)
+    vector<int> vTrackingStates(nImages);
 
     cout << endl << "-------" << endl;
     cout << "Start processing sequence ..." << endl;
@@ -107,6 +112,7 @@ int main(int argc, char **argv)
 
         // Pass the image to the SLAM system
         SLAM.TrackMonocular(im,tframe);
+        vTrackingStates[ni] = SLAM.GetTrackingState();
 
 #ifdef COMPILEDWITHC11
         std::chrono::steady_clock::time_point t2 = std::chrono::steady_clock::now();
@@ -151,7 +157,23 @@ int main(int argc, char **argv)
     // Save camera trajectory
     SLAM.SaveKeyFrameTrajectoryTUM("KeyFrameTrajectory.txt");
 
-    return 0;
+    // Per-frame output: state of every input frame ('timestamp[s] state')
+    ofstream fStates("FrameStates.txt");
+    fStates << fixed << setprecision(9);
+    for(int ni=0; ni<nImages; ni++)
+        fStates << vTimestamps[ni] << " " << vTrackingStates[ni] << endl;
+    fStates.close();
+
+    // Per-frame poses Twc of the largest map ('timestamp[ns] tx ty tz qx qy qz qw').
+    // It dereferences keyframes, so only call it if the map was initialised.
+    ifstream fKeyFrames("KeyFrameTrajectory.txt");
+    if(fKeyFrames.peek() != ifstream::traits_type::eof())
+        SLAM.SaveTrajectoryEuRoC("FrameTrajectory_euroc.txt");
+
+    // System::Shutdown() does not join the SLAM and viewer threads. Returning from main would destroy
+    // objects (e.g. Qt) they still use and can segfault, so exit without teardown. All files are closed.
+    cout.flush();
+    _Exit(0);
 }
 
 void LoadImages(const string &strFile, vector<string> &vstrImageFilenames, vector<double> &vTimestamps)
