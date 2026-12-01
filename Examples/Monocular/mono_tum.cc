@@ -164,11 +164,10 @@ int main(int argc, char **argv)
         fStates << vTimestamps[ni] << " " << vTrackingStates[ni] << endl;
     fStates.close();
 
-    // Per-frame poses Twc of the largest map ('timestamp[ns] tx ty tz qx qy qz qw').
-    // It dereferences keyframes, so only call it if the map was initialised.
-    ifstream fKeyFrames("KeyFrameTrajectory.txt");
-    if(fKeyFrames.peek() != ifstream::traits_type::eof())
-        SLAM.SaveTrajectoryEuRoC("FrameTrajectory_euroc.txt");
+    // Per-frame poses Twc of the largest map ('timestamp[ns] tx ty tz qx qy qz qw'). Writes no file if
+    // there is no map. Do not test KeyFrameTrajectory.txt for this: it only covers the current map,
+    // which is empty if tracking was lost shortly before the end.
+    SLAM.SaveTrajectoryEuRoC("FrameTrajectory_euroc.txt");
 
     // System::Shutdown() does not join the SLAM and viewer threads. Returning from main would destroy
     // objects (e.g. Qt) they still use and can segfault, so exit without teardown. All files are closed.
