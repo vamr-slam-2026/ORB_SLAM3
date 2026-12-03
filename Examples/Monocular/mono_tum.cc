@@ -16,12 +16,35 @@
 * If not, see <http://www.gnu.org/licenses/>.
 */
 
+// vamr fork: instrumented monocular runner for TUM-style sequences (<sequence_dir>/rgb.txt).
+//
+//   mono_tum --vocab ORBvoc.txt --settings orbslam3.yaml --sequence_dir <dir> --output_dir <dir>
+//            [--timestamps <dir>/rgb.txt] [--no_viewer]
+//   mono_tum ORBvoc.txt orbslam3.yaml <dir>          (legacy form: output to the current directory)
+//
+// Tracking is unchanged: every image is passed once to System::TrackMonocular, at the dataset's frame
+// rate. Outputs in --output_dir (see CHANGES.md):
+//   poses_per_image.csv  one row per input image: state, map id, pose as returned at this frame, counts, events
+//   traj_final.txt       all frames, every map, end of run (after loop closing / global BA), TUM
+//   traj_kf.txt          keyframes, every map, end of run, TUM
+//   traj_final_maps.csv, traj_kf_maps.csv   'timestamp,map_id' for the two files above
+//   meta.json            run information and totals
+//   KeyFrameTrajectory.txt, FrameTrajectory_euroc.txt   ORB-SLAM3's own savers (current / largest map)
+
 #include<iostream>
 #include<algorithm>
 #include<fstream>
+#include<sstream>
 #include<chrono>
+#include<cmath>
 #include<cstdlib>
+#include<cstring>
+#include<ctime>
 #include<iomanip>
+#include<map>
+#include<set>
+#include<sys/stat.h>
+#include<unistd.h>
 
 #include<opencv2/core/core.hpp>
 
@@ -29,119 +52,250 @@
 
 using namespace std;
 
-void LoadImages(const string &strFile, vector<string> &vstrImageFilenames,
-                vector<double> &vTimestamps);
+struct FrameEntry
+{
+    string tsText;   // timestamp as written in the frame list
+    double t;
+    string file;
+};
+
+struct Row
+{
+    int idx;
+    long unsigned int frameId;
+    int state;
+    long unsigned int mapId;
+    bool valid;
+    float p[7];      // tx ty tz qx qy qz qw (camera-to-world)
+    bool isKF;
+    ORB_SLAM3::System::FrameInfo info;
+    double trackMs;
+    string events;
+};
+
+static bool LoadFrames(const string &file, vector<FrameEntry> &frames);
+static bool MakeDirs(const string &dir);
+static string StateName(int s);
+static string IsoTime(time_t t);
+static string JsonStr(const string &s);
+
+static void WriteRow(ofstream &f, const Row &r, const vector<FrameEntry> &frames)
+{
+    const ORB_SLAM3::System::FrameInfo &I = r.info;
+    auto cnt = [](int v) { return v < 0 ? string() : to_string(v); };
+    const char *method[] = {"", "motion_model", "reference_kf"};
+    f << r.idx << "," << frames[r.idx].file << "," << frames[r.idx].tsText << "," << StateName(r.state) << ","
+      << r.mapId << "," << (r.valid ? 1 : 0);
+    for (int k = 0; k < 7; k++)
+    {
+        if (r.valid) f << "," << setprecision(9) << r.p[k];
+        else f << ",nan";
+    }
+    f << "," << (r.isKF ? 1 : 0) << "," << I.nFeatures << "," << cnt(I.lmMatches) << "," << cnt(I.lmInliers) << ","
+      << ((I.f2fMethod >= 0 && I.f2fMethod <= 2) ? method[I.f2fMethod] : "") << ","
+      << cnt(I.f2fMatches) << "," << cnt(I.f2fInliers) << "," << setprecision(3) << r.trackMs << "," << r.events << "\n";
+}
 
 int main(int argc, char **argv)
 {
-    if(argc != 4)
+    // ------------------------------------------------------------------ arguments
+    string vocab, settings, seqDir, tsFile, outDir = ".";
+    bool useViewer = true;
+    if (argc == 4 && strncmp(argv[1], "--", 2) != 0)
     {
-        cerr << endl << "Usage: ./mono_tum path_to_vocabulary path_to_settings path_to_sequence" << endl;
+        vocab = argv[1]; settings = argv[2]; seqDir = argv[3];
+    }
+    else
+    {
+        for (int i = 1; i < argc; i++)
+        {
+            string a = argv[i];
+            auto next = [&](string &dst) {
+                if (i + 1 >= argc) { cerr << "missing value for " << a << endl; exit(1); }
+                dst = argv[++i];
+            };
+            if (a == "--vocab") next(vocab);
+            else if (a == "--settings") next(settings);
+            else if (a == "--sequence_dir") next(seqDir);
+            else if (a == "--timestamps") next(tsFile);
+            else if (a == "--output_dir") next(outDir);
+            else if (a == "--no_viewer") useViewer = false;
+            else { cerr << "unknown argument " << a << endl; return 1; }
+        }
+    }
+    if (vocab.empty() || settings.empty() || seqDir.empty())
+    {
+        cerr << endl << "Usage: ./mono_tum --vocab ORBvoc.txt --settings settings.yaml --sequence_dir DIR"
+             << " --output_dir DIR [--timestamps DIR/rgb.txt] [--no_viewer]" << endl
+             << "       ./mono_tum path_to_vocabulary path_to_settings path_to_sequence" << endl;
         return 1;
     }
+    if (tsFile.empty())
+        tsFile = seqDir + "/rgb.txt";
+    if (!MakeDirs(outDir))
+    {
+        cerr << "cannot create output directory " << outDir << endl;
+        return 1;
+    }
+    const string out = outDir + "/";
 
     // Retrieve paths to images
-    vector<string> vstrImageFilenames;
-    vector<double> vTimestamps;
-    string strFile = string(argv[3])+"/rgb.txt";
-    LoadImages(strFile, vstrImageFilenames, vTimestamps);
+    vector<FrameEntry> frames;
+    if (!LoadFrames(tsFile, frames))
+    {
+        cerr << "cannot read frame list " << tsFile << endl;
+        return 1;
+    }
+    int nImages = frames.size();
 
-    int nImages = vstrImageFilenames.size();
+    time_t tStart = time(nullptr);
+    auto wallStart = chrono::steady_clock::now();
 
     // Create SLAM system. It initializes all system threads and gets ready to process frames.
-    ORB_SLAM3::System SLAM(argv[1],argv[2],ORB_SLAM3::System::MONOCULAR,true);
+    // Without viewer no Pangolin window or viewer thread is created.
+    ORB_SLAM3::System SLAM(vocab, settings, ORB_SLAM3::System::MONOCULAR, useViewer);
     float imageScale = SLAM.GetImageScale();
 
     // Vector for tracking time statistics
     vector<float> vTimesTrack;
     vTimesTrack.resize(nImages);
 
-    // Tracking state after each frame (Tracking::eTrackingState, 2 = OK)
-    vector<int> vTrackingStates(nImages);
+    ofstream fCsv((out + "poses_per_image.csv").c_str());
+    fCsv << fixed
+         << "frame_idx,image_file,timestamp,state,map_id,pose_valid,tx,ty,tz,qx,qy,qz,qw,is_keyframe,"
+            "n_features,n_matches,n_inliers,f2f_method,n_matches_f2f,n_inliers_f2f,track_time_ms,events\n";
 
     cout << endl << "-------" << endl;
     cout << "Start processing sequence ..." << endl;
     cout << "Images in the sequence: " << nImages << endl << endl;
 
-    double t_resize = 0.f;
-    double t_track = 0.f;
+    // Rows are held back while the system is not initialised: monocular initialisation turns an
+    // earlier frame (Tracking::mInitialFrame) into a keyframe, and that row must still be editable.
+    vector<Row> pending;
+    ORB_SLAM3::System::FrameInfo prev;
+    prev.state = ORB_SLAM3::Tracking::NO_IMAGES_YET;
+    bool first = true;
+    set<long unsigned int> mapsSeen;
+    int nValid = 0, nKF = 0;
 
     // Main loop
     cv::Mat im;
     for(int ni=0; ni<nImages; ni++)
     {
         // Read image from file
-        im = cv::imread(string(argv[3])+"/"+vstrImageFilenames[ni],cv::IMREAD_UNCHANGED); //,cv::IMREAD_UNCHANGED);
-        double tframe = vTimestamps[ni];
+        im = cv::imread(seqDir+"/"+frames[ni].file,cv::IMREAD_UNCHANGED); //,cv::IMREAD_UNCHANGED);
+        double tframe = frames[ni].t;
 
         if(im.empty())
         {
             cerr << endl << "Failed to load image at: "
-                 << string(argv[3]) << "/" << vstrImageFilenames[ni] << endl;
+                 << seqDir << "/" << frames[ni].file << endl;
             return 1;
         }
 
         if(imageScale != 1.f)
         {
-#ifdef REGISTER_TIMES
-    #ifdef COMPILEDWITHC11
-            std::chrono::steady_clock::time_point t_Start_Resize = std::chrono::steady_clock::now();
-    #else
-            std::chrono::monotonic_clock::time_point t_Start_Resize = std::chrono::monotonic_clock::now();
-    #endif
-#endif
             int width = im.cols * imageScale;
             int height = im.rows * imageScale;
             cv::resize(im, im, cv::Size(width, height));
-#ifdef REGISTER_TIMES
-    #ifdef COMPILEDWITHC11
-            std::chrono::steady_clock::time_point t_End_Resize = std::chrono::steady_clock::now();
-    #else
-            std::chrono::monotonic_clock::time_point t_End_Resize = std::chrono::monotonic_clock::now();
-    #endif
-            t_resize = std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(t_End_Resize - t_Start_Resize).count();
-            SLAM.InsertResizeTime(t_resize);
-#endif
         }
 
-#ifdef COMPILEDWITHC11
-        std::chrono::steady_clock::time_point t1 = std::chrono::steady_clock::now();
-#else
-        std::chrono::monotonic_clock::time_point t1 = std::chrono::monotonic_clock::now();
-#endif
+        auto t1 = chrono::steady_clock::now();
 
         // Pass the image to the SLAM system
-        SLAM.TrackMonocular(im,tframe);
-        vTrackingStates[ni] = SLAM.GetTrackingState();
+        Sophus::SE3f Tcw = SLAM.TrackMonocular(im,tframe);
 
-#ifdef COMPILEDWITHC11
-        std::chrono::steady_clock::time_point t2 = std::chrono::steady_clock::now();
-#else
-        std::chrono::monotonic_clock::time_point t2 = std::chrono::monotonic_clock::now();
-#endif
-
-#ifdef REGISTER_TIMES
-            t_track = t_resize + std::chrono::duration_cast<std::chrono::duration<double,std::milli> >(t2 - t1).count();
-            SLAM.InsertTrackTime(t_track);
-#endif
-
-        double ttrack= std::chrono::duration_cast<std::chrono::duration<double> >(t2 - t1).count();
-
+        auto t2 = chrono::steady_clock::now();
+        double ttrack = chrono::duration_cast<chrono::duration<double> >(t2 - t1).count();
         vTimesTrack[ni]=ttrack;
 
-        // Wait to load the next frame
+        // ---------------------------------------------------------- per-frame record (read-only)
+        ORB_SLAM3::System::FrameInfo I = SLAM.GetLastFrameInfo();
+        Row r;
+        r.idx = ni;
+        r.frameId = I.frameId;
+        r.state = I.state;
+        r.mapId = I.mapId;
+        r.info = I;
+        r.trackMs = ttrack * 1e3;
+        Sophus::SE3f Twc = Tcw.inverse();
+        Eigen::Vector3f t = Twc.translation();
+        Eigen::Quaternionf q = Twc.unit_quaternion();
+        float p[7] = {t(0), t(1), t(2), q.x(), q.y(), q.z(), q.w()};
+        r.valid = I.hasPose;
+        for (int k = 0; k < 7; k++)
+        {
+            r.p[k] = p[k];
+            r.valid = r.valid && std::isfinite(p[k]);
+        }
+        nValid += r.valid;
+
+        // Keyframes created in this call: one at this frame; monocular initialisation creates two,
+        // the second one at the initialisation's first frame.
+        long unsigned int newKFs = (first || I.nKeyFramesCreated < prev.nKeyFramesCreated)
+                                       ? I.nKeyFramesCreated : I.nKeyFramesCreated - prev.nKeyFramesCreated;
+        r.isKF = newKFs >= 1;
+        nKF += newKFs;
+        if (newKFs >= 2)
+            for (Row &o : pending)
+                if (o.frameId == I.initialFrameId)
+                    o.isKF = true;
+
+        // Events (';'-separated). Loop closures and merges run in their own thread: they are reported
+        // at the first frame after their counter changed.
+        using TS = ORB_SLAM3::Tracking;
+        vector<string> ev;
+        bool wasTracking = prev.state == TS::OK || prev.state == TS::OK_KLT || prev.state == TS::RECENTLY_LOST;
+        if (I.state == TS::OK && (prev.state == TS::NOT_INITIALIZED || prev.state == TS::NO_IMAGES_YET))
+            ev.push_back("init_done");
+        if (I.state == TS::RECENTLY_LOST && prev.state != TS::RECENTLY_LOST)
+            ev.push_back("recently_lost");
+        if (I.state == TS::LOST && wasTracking)
+            ev.push_back("tracking_lost");
+        if (I.state == TS::OK && (prev.state == TS::RECENTLY_LOST || prev.state == TS::LOST) && I.mapId == prev.mapId)
+            ev.push_back("relocalized");
+        if (!first && I.mapId != prev.mapId)
+            ev.push_back("new_map:" + to_string(prev.mapId) + "->" + to_string(I.mapId));
+        if (I.nLoops > prev.nLoops)
+            ev.push_back("loop_closure" + (I.nLoops - prev.nLoops > 1 ? ":" + to_string(I.nLoops - prev.nLoops) : string()));
+        if (I.nMerges > prev.nMerges)
+            ev.push_back("map_merge" + (I.nMerges - prev.nMerges > 1 ? ":" + to_string(I.nMerges - prev.nMerges) : string()));
+        if (I.nResets > prev.nResets)
+            ev.push_back("reset");
+        for (size_t k = 0; k < ev.size(); k++)
+            r.events += (k ? ";" : "") + ev[k];
+
+        mapsSeen.insert(I.mapId);
+        prev = I;
+        first = false;
+
+        pending.push_back(r);
+        if (I.state != TS::NOT_INITIALIZED && I.state != TS::NO_IMAGES_YET && I.state != TS::SYSTEM_NOT_READY)
+        {
+            for (const Row &o : pending)
+                WriteRow(fCsv, o, frames);
+            pending.clear();
+            fCsv.flush();
+        }
+
+        // Wait to load the next frame (real-time pacing, including the time spent on logging)
         double T=0;
         if(ni<nImages-1)
-            T = vTimestamps[ni+1]-tframe;
+            T = frames[ni+1].t-tframe;
         else if(ni>0)
-            T = tframe-vTimestamps[ni-1];
+            T = tframe-frames[ni-1].t;
 
-        if(ttrack<T)
-            usleep((T-ttrack)*1e6);
+        double tspent = chrono::duration_cast<chrono::duration<double> >(chrono::steady_clock::now() - t1).count();
+        if(tspent<T)
+            usleep((T-tspent)*1e6);
     }
+    for (const Row &o : pending)
+        WriteRow(fCsv, o, frames);
+    fCsv.close();
 
     // Stop all threads
     SLAM.Shutdown();
+    ORB_SLAM3::System::FrameInfo last = SLAM.GetLastFrameInfo();
 
     // Tracking time statistics
     sort(vTimesTrack.begin(),vTimesTrack.end());
@@ -154,20 +308,47 @@ int main(int argc, char **argv)
     cout << "median tracking time: " << vTimesTrack[nImages/2] << endl;
     cout << "mean tracking time: " << totaltime/nImages << endl;
 
-    // Save camera trajectory
-    SLAM.SaveKeyFrameTrajectoryTUM("KeyFrameTrajectory.txt");
+    // End-of-run trajectories of every map, and ORB-SLAM3's own files
+    SLAM.SaveTrajectoryAllMaps(out + "traj_final.txt", out + "traj_final_maps.csv");
+    SLAM.SaveKeyFrameTrajectoryAllMaps(out + "traj_kf.txt", out + "traj_kf_maps.csv");
+    SLAM.SaveKeyFrameTrajectoryTUM(out + "KeyFrameTrajectory.txt");
+    // Writes no file if there is no map.
+    SLAM.SaveTrajectoryEuRoC(out + "FrameTrajectory_euroc.txt");
 
-    // Per-frame output: state of every input frame ('timestamp[s] state')
-    ofstream fStates("FrameStates.txt");
-    fStates << fixed << setprecision(9);
-    for(int ni=0; ni<nImages; ni++)
-        fStates << vTimestamps[ni] << " " << vTrackingStates[ni] << endl;
-    fStates.close();
+    time_t tEnd = time(nullptr);
+    double runtime = chrono::duration_cast<chrono::duration<double> >(chrono::steady_clock::now() - wallStart).count();
+    char host[256] = {0};
+    gethostname(host, sizeof(host) - 1);
+    string args;
+    for (int i = 0; i < argc; i++)
+        args += (i ? ", " : "") + JsonStr(argv[i]);
 
-    // Per-frame poses Twc of the largest map ('timestamp[ns] tx ty tz qx qy qz qw'). Writes no file if
-    // there is no map. Do not test KeyFrameTrajectory.txt for this: it only covers the current map,
-    // which is empty if tracking was lost shortly before the end.
-    SLAM.SaveTrajectoryEuRoC("FrameTrajectory_euroc.txt");
+    ofstream fMeta((out + "meta.json").c_str());
+    fMeta << fixed << setprecision(3)
+          << "{\n"
+          << "  \"program\": \"mono_tum (vamr)\",\n"
+          << "  \"argv\": [" << args << "],\n"
+          << "  \"vocabulary\": " << JsonStr(vocab) << ",\n"
+          << "  \"settings\": " << JsonStr(settings) << ",\n"
+          << "  \"sequence_dir\": " << JsonStr(seqDir) << ",\n"
+          << "  \"timestamps\": " << JsonStr(tsFile) << ",\n"
+          << "  \"viewer\": " << (useViewer ? "true" : "false") << ",\n"
+          << "  \"hostname\": " << JsonStr(host) << ",\n"
+          << "  \"start_time\": " << JsonStr(IsoTime(tStart)) << ",\n"
+          << "  \"end_time\": " << JsonStr(IsoTime(tEnd)) << ",\n"
+          << "  \"runtime_s\": " << runtime << ",\n"
+          << "  \"n_images\": " << nImages << ",\n"
+          << "  \"n_valid_poses\": " << nValid << ",\n"
+          << "  \"n_keyframes_created\": " << nKF << ",\n"
+          << "  \"n_maps_created\": " << mapsSeen.size() << ",\n"
+          << "  \"n_maps_final\": " << last.nMaps << ",\n"
+          << "  \"n_loop_closures\": " << last.nLoops << ",\n"
+          << "  \"n_map_merges\": " << last.nMerges << ",\n"
+          << "  \"n_resets\": " << last.nResets << ",\n"
+          << "  \"track_time_median_ms\": " << vTimesTrack[nImages/2] * 1e3 << ",\n"
+          << "  \"track_time_mean_ms\": " << totaltime / nImages * 1e3 << "\n"
+          << "}\n";
+    fMeta.close();
 
     // System::Shutdown() does not join the SLAM and viewer threads. Returning from main would destroy
     // objects (e.g. Qt) they still use and can segfault, so exit without teardown. All files are closed.
@@ -175,31 +356,77 @@ int main(int argc, char **argv)
     _Exit(0);
 }
 
-void LoadImages(const string &strFile, vector<string> &vstrImageFilenames, vector<double> &vTimestamps)
+// Frame list 'timestamp filename' (TUM rgb.txt); lines starting with '#' and empty lines are skipped.
+static bool LoadFrames(const string &file, vector<FrameEntry> &frames)
 {
-    ifstream f;
-    f.open(strFile.c_str());
-
-    // skip first three lines
-    string s0;
-    getline(f,s0);
-    getline(f,s0);
-    getline(f,s0);
-
-    while(!f.eof())
+    ifstream f(file.c_str());
+    if (!f.is_open())
+        return false;
+    string s;
+    while (getline(f, s))
     {
-        string s;
-        getline(f,s);
-        if(!s.empty())
-        {
-            stringstream ss;
-            ss << s;
-            double t;
-            string sRGB;
-            ss >> t;
-            vTimestamps.push_back(t);
-            ss >> sRGB;
-            vstrImageFilenames.push_back(sRGB);
-        }
+        size_t b = s.find_first_not_of(" \t\r");
+        if (b == string::npos || s[b] == '#')
+            continue;
+        stringstream ss(s);
+        FrameEntry fr;
+        ss >> fr.tsText >> fr.file;
+        if (fr.file.empty())
+            continue;
+        fr.t = atof(fr.tsText.c_str());
+        frames.push_back(fr);
     }
+    return !frames.empty();
+}
+
+static bool MakeDirs(const string &dir)
+{
+    string cur;
+    stringstream ss(dir);
+    string part;
+    if (!dir.empty() && dir[0] == '/')
+        cur = "/";
+    while (getline(ss, part, '/'))
+    {
+        if (part.empty())
+            continue;
+        cur += part + "/";
+        mkdir(cur.c_str(), 0775);
+    }
+    struct stat st;
+    return stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static string StateName(int s)
+{
+    switch (s)
+    {
+        case -1: return "SYSTEM_NOT_READY";
+        case 0: return "NO_IMAGES_YET";
+        case 1: return "NOT_INITIALIZED";
+        case 2: return "OK";
+        case 3: return "RECENTLY_LOST";
+        case 4: return "LOST";
+        case 5: return "OK_KLT";
+    }
+    return to_string(s);
+}
+
+static string IsoTime(time_t t)
+{
+    char buf[64];
+    strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%S%z", localtime(&t));
+    return buf;
+}
+
+static string JsonStr(const string &s)
+{
+    string o = "\"";
+    for (char c : s)
+    {
+        if (c == '"' || c == '\\') o += '\\';
+        if (c == '\n') { o += "\\n"; continue; }
+        o += c;
+    }
+    return o + "\"";
 }
