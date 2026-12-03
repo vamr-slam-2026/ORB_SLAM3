@@ -1793,6 +1793,7 @@ void Tracking::ResetFrameIMU()
 
 void Tracking::Track()
 {
+    mFrameStats = FrameStats(); mFrameStats.frameId = mCurrentFrame.mnId;  // vamr instrumentation (write-only)
 
     if (bStepByStep)
     {
@@ -2728,6 +2729,7 @@ bool Tracking::TrackReferenceKeyFrame()
     vector<MapPoint*> vpMapPointMatches;
 
     int nmatches = matcher.SearchByBoW(mpReferenceKF,mCurrentFrame,vpMapPointMatches);
+    mFrameStats.f2fMethod = 2; mFrameStats.f2fMatches = nmatches; mFrameStats.f2fInliers = -1;  // vamr instrumentation (write-only)
 
     if(nmatches<15)
     {
@@ -2771,6 +2773,7 @@ bool Tracking::TrackReferenceKeyFrame()
                 nmatchesMap++;
         }
     }
+    mFrameStats.f2fInliers = nmatchesMap;  // vamr instrumentation (write-only)
 
     if (mSensor == System::IMU_MONOCULAR || mSensor == System::IMU_STEREO || mSensor == System::IMU_RGBD)
         return true;
@@ -2896,6 +2899,7 @@ bool Tracking::TrackWithMotionModel()
 
     }
 
+    mFrameStats.f2fMethod = 1; mFrameStats.f2fMatches = nmatches; mFrameStats.f2fInliers = -1;  // vamr instrumentation (write-only)
     if(nmatches<20)
     {
         Verbose::PrintMess("Not enough matches!!", Verbose::VERBOSITY_NORMAL);
@@ -2934,6 +2938,7 @@ bool Tracking::TrackWithMotionModel()
         }
     }
 
+    mFrameStats.f2fInliers = nmatchesMap;  // vamr instrumentation (write-only)
     if(mbOnlyTracking)
     {
         mbVO = nmatchesMap<10;
@@ -2965,6 +2970,7 @@ bool Tracking::TrackLocalMap()
             if(mCurrentFrame.mvbOutlier[i])
                 aux2++;
         }
+    mFrameStats.lmMatches = aux1;  // vamr instrumentation (write-only)
 
     int inliers;
     if (!mpAtlas->isImuInitialized())
@@ -3027,6 +3033,7 @@ bool Tracking::TrackLocalMap()
     // Decide if the tracking was succesful
     // More restrictive if there was a relocalization recently
     mpLocalMapper->mnMatchesInliers=mnMatchesInliers;
+    mFrameStats.lmInliers = mnMatchesInliers;  // vamr instrumentation (write-only)
     if(mCurrentFrame.mnId<mnLastRelocFrameId+mMaxFrames && mnMatchesInliers<50)
         return false;
 
@@ -3779,6 +3786,7 @@ bool Tracking::Relocalization()
 void Tracking::Reset(bool bLocMap)
 {
     Verbose::PrintMess("System Reseting", Verbose::VERBOSITY_NORMAL);
+    mnResets++;  // vamr instrumentation (write-only)
 
     if(mpViewer)
     {
@@ -3840,6 +3848,7 @@ void Tracking::Reset(bool bLocMap)
 void Tracking::ResetActiveMap(bool bLocMap)
 {
     Verbose::PrintMess("Active map Reseting", Verbose::VERBOSITY_NORMAL);
+    mnResets++;  // vamr instrumentation (write-only)
     if(mpViewer)
     {
         mpViewer->RequestStop();

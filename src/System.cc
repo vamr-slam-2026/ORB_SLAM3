@@ -1551,5 +1551,119 @@ string System::CalculateCheckSum(string filename, int type)
     return checksum;
 }
 
-} //namespace ORB_SLAM
+// ------------------------------------------------------------------ vamr instrumentation (read-only)
+System::FrameInfo System::GetLastFrameInfo()
+{
+    FrameInfo info;
+    const Frame &F = mpTracker->mCurrentFrame;
+    const Tracking::FrameStats &S = mpTracker->mFrameStats;
+    info.frameId = F.mnId;
+    info.state = mpTracker->mState;
+    info.hasPose = F.HasPose();
+    Map* pMap = mpAtlas->GetCurrentMap();
+    info.mapId = pMap ? pMap->GetId() : 0;
+    info.nMaps = mpAtlas->CountMaps();
+    info.nKeyFramesCreated = KeyFrame::nNextId;
+    info.initialFrameId = mpTracker->mInitialFrame.mnId;
+    info.nFeatures = F.N;
+    if (S.frameId == F.mnId)
+    {
+        info.f2fMethod = S.f2fMethod;
+        info.f2fMatches = S.f2fMatches;
+        info.f2fInliers = S.f2fInliers;
+        info.lmMatches = S.lmMatches;
+        info.lmInliers = S.lmInliers;
+    }
+    info.nLoops = mpLoopCloser->mnNumLoops;
+    info.nMerges = mpLoopCloser->mnNumMerges;
+    info.nResets = mpTracker->mnResets;
+    return info;
+}
 
+// Pose of the first keyframe (lowest id) of every map with keyframes: Twc0, used as the map origin.
+static map<Map*, Sophus::SE3f> MapOrigins(Atlas* pAtlas)
+{
+    map<Map*, Sophus::SE3f> origins;
+    for (Map* pMap : pAtlas->GetAllMaps())
+    {
+        vector<KeyFrame*> vpKFs = pMap->GetAllKeyFrames();
+        if (vpKFs.empty())
+            continue;
+        KeyFrame* pKF0 = *min_element(vpKFs.begin(), vpKFs.end(), KeyFrame::lId);
+        origins[pMap] = pKF0->GetPoseInverse();
+    }
+    return origins;
+}
+
+static void WriteTum(ofstream &f, ofstream &fm, double t, const Sophus::SE3f &Twc, long unsigned int mapId)
+{
+    Eigen::Vector3f twc = Twc.translation();
+    Eigen::Quaternionf q = Twc.unit_quaternion();
+    f << setprecision(9) << t << " " << twc(0) << " " << twc(1) << " " << twc(2) << " "
+      << q.x() << " " << q.y() << " " << q.z() << " " << q.w() << "\n";
+    fm << setprecision(9) << t << "," << mapId << "\n";
+}
+
+void System::SaveTrajectoryAllMaps(const string &trajFile, const string &mapsFile)
+{
+    cout << endl << "Saving trajectory of all maps to " << trajFile << " ..." << endl;
+    map<Map*, Sophus::SE3f> origins = MapOrigins(mpAtlas);
+
+    ofstream f(trajFile.c_str()), fm(mapsFile.c_str());
+    f << fixed;
+    fm << fixed << "timestamp,map_id\n";
+
+    // Same traversal as SaveTrajectoryEuRoC: frame pose relative to its reference keyframe, chained
+    // through the spanning tree if that keyframe was culled. Frames flagged lost are skipped, and so is
+    // the copy of the previous entry that Tracking stores for a frame without pose (same timestamp).
+    list<KeyFrame*>::iterator lRit = mpTracker->mlpReferences.begin();
+    list<double>::iterator lT = mpTracker->mlFrameTimes.begin();
+    list<bool>::iterator lbL = mpTracker->mlbLost.begin();
+    double tLast = -1.0;
+    int n = 0;
+    for (auto lit = mpTracker->mlRelativeFramePoses.begin(), lend = mpTracker->mlRelativeFramePoses.end();
+         lit != lend; lit++, lRit++, lT++, lbL++)
+    {
+        if (*lbL || *lT == tLast)
+            continue;
+        KeyFrame* pKF = *lRit;
+        Sophus::SE3f Trw;
+        while (pKF && pKF->isBad())
+        {
+            Trw = Trw * pKF->mTcp;
+            pKF = pKF->GetParent();
+        }
+        if (!pKF)
+            continue;
+        auto it = origins.find(pKF->GetMap());
+        if (it == origins.end())
+            continue;
+        Trw = Trw * pKF->GetPose() * it->second;
+        WriteTum(f, fm, *lT, ((*lit) * Trw).inverse(), pKF->GetMap()->GetId());
+        tLast = *lT;
+        n++;
+    }
+    cout << n << " poses saved" << endl;
+}
+
+void System::SaveKeyFrameTrajectoryAllMaps(const string &trajFile, const string &mapsFile)
+{
+    cout << endl << "Saving keyframe trajectory of all maps to " << trajFile << " ..." << endl;
+    map<Map*, Sophus::SE3f> origins = MapOrigins(mpAtlas);
+
+    ofstream f(trajFile.c_str()), fm(mapsFile.c_str());
+    f << fixed;
+    fm << fixed << "timestamp,map_id\n";
+
+    vector<KeyFrame*> vpKFs;
+    for (auto &o : origins)
+        for (KeyFrame* pKF : o.first->GetAllKeyFrames())
+            if (!pKF->isBad())
+                vpKFs.push_back(pKF);
+    sort(vpKFs.begin(), vpKFs.end(), [](KeyFrame* a, KeyFrame* b) { return a->mTimeStamp < b->mTimeStamp; });
+    for (KeyFrame* pKF : vpKFs)
+        WriteTum(f, fm, pKF->mTimeStamp, (pKF->GetPose() * origins[pKF->GetMap()]).inverse(), pKF->GetMap()->GetId());
+    cout << vpKFs.size() << " keyframes saved" << endl;
+}
+
+} //namespace ORB_SLAM

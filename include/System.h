@@ -177,6 +177,30 @@ public:
     std::vector<MapPoint*> GetTrackedMapPoints();
     std::vector<cv::KeyPoint> GetTrackedKeyPointsUn();
 
+    // vamr instrumentation (read-only). Information about the frame processed by the last
+    // TrackMonocular/TrackStereo/TrackRGBD call; call it right after that call, from the same thread.
+    struct FrameInfo {
+        long unsigned int frameId = 0;            // ORB-SLAM3 internal frame id (Frame::mnId)
+        int state = -1;                           // Tracking::eTrackingState
+        bool hasPose = false;                     // the frame has a pose (Frame::HasPose)
+        long unsigned int mapId = 0;              // id of the active Atlas map
+        int nMaps = 0;                            // maps in the Atlas (merged-away maps excluded)
+        long unsigned int nKeyFramesCreated = 0;  // KeyFrame::nNextId (keyframes created so far)
+        long unsigned int initialFrameId = 0;     // Frame::mnId of the monocular initialisation's first frame
+        int nFeatures = 0;                        // ORB keypoints of the frame
+        int f2fMethod = 0, f2fMatches = -1, f2fInliers = -1;  // see Tracking::FrameStats
+        int lmMatches = -1, lmInliers = -1;
+        int nLoops = 0, nMerges = 0, nResets = 0; // cumulative counters
+    };
+    FrameInfo GetLastFrameInfo();
+
+    // vamr: like SaveTrajectoryEuRoC / SaveKeyFrameTrajectoryTUM, but for every map of the Atlas
+    // (not only the largest / the current one). TUM format, seconds, Twc. Each map is expressed relative
+    // to its first keyframe (as SaveTrajectoryEuRoC does for the largest map). mapsFile: 'timestamp,map_id'
+    // per written pose, in the same order. Call after Shutdown().
+    void SaveTrajectoryAllMaps(const string &trajFile, const string &mapsFile);
+    void SaveKeyFrameTrajectoryAllMaps(const string &trajFile, const string &mapsFile);
+
     // For debugging
     double GetTimeFromIMUInit();
     bool isLost();

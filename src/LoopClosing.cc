@@ -170,6 +170,7 @@ void LoopClosing::Run()
                         //mpTracker->SetStepByStep(true);
 
                         Verbose::PrintMess("*Merge detected", Verbose::VERBOSITY_QUIET);
+                        mnNumMerges++;  // vamr instrumentation (write-only)
 
 #ifdef REGISTER_TIMES
                         std::chrono::steady_clock::time_point time_StartMerge = std::chrono::steady_clock::now();
@@ -262,6 +263,7 @@ void LoopClosing::Run()
                     }
 
                     if (bGoodLoop) {
+                        mnNumLoops++;  // vamr instrumentation (write-only)
 
                         mvpLoopMapPoints = mvpLoopMPs;
 

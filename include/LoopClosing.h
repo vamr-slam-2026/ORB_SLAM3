@@ -21,6 +21,7 @@
 #define LOOPCLOSING_H
 
 #include "KeyFrame.h"
+#include <atomic>
 #include "LocalMapping.h"
 #include "Atlas.h"
 #include "ORBVocabulary.h"
@@ -53,6 +54,10 @@ public:
 public:
 
     LoopClosing(Atlas* pAtlas, KeyFrameDatabase* pDB, ORBVocabulary* pVoc,const bool bFixScale, const bool bActiveLC);
+
+    // vamr instrumentation: counters of accepted loop closures and map merges (write-only)
+    std::atomic<int> mnNumLoops{0};
+    std::atomic<int> mnNumMerges{0};
 
     void SetTracker(Tracking* pTracker);
 

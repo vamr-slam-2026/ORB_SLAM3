@@ -21,6 +21,7 @@
 #define TRACKING_H
 
 #include <opencv2/core/core.hpp>
+#include <atomic>
 #include <opencv2/features2d/features2d.hpp>
 
 #include "Viewer.h"
@@ -130,6 +131,19 @@ public:
 
     eTrackingState mState;
     eTrackingState mLastProcessedState;
+
+    // vamr instrumentation: per-frame tracking statistics and a reset counter. Written by tracking,
+    // never read by ORB-SLAM3 itself (only by System::GetLastFrameInfo). -1 = stage did not run.
+    struct FrameStats {
+        long unsigned int frameId = 0;
+        int f2fMethod = 0;    // frame-to-frame stage: 0 not run, 1 motion model, 2 reference keyframe (last attempt)
+        int f2fMatches = -1;  // matches before pose optimisation
+        int f2fInliers = -1;  // map-point inliers after outlier rejection
+        int lmMatches = -1;   // local-map stage: map-point matches before pose optimisation
+        int lmInliers = -1;   // local-map stage: inliers after outlier rejection (mnMatchesInliers)
+    };
+    FrameStats mFrameStats;
+    std::atomic<int> mnResets{0};
 
     // Input sensor
     int mSensor;
