@@ -20,6 +20,7 @@
 //
 //   mono_tum --vocab ORBvoc.txt --settings orbslam3.yaml --sequence_dir <dir> --output_dir <dir>
 //            [--timestamps <dir>/rgb.txt] [--no_viewer]
+//            [--refine [--refine_min_inliers 30] [--refine_max_kf_gap_s 2.0]]
 //   mono_tum ORBvoc.txt orbslam3.yaml <dir>          (legacy form: output to the current directory)
 //
 // Tracking is unchanged: every image is passed once to System::TrackMonocular, at the dataset's frame
@@ -30,6 +31,10 @@
 //   traj_final_maps.csv, traj_kf_maps.csv   'timestamp,map_id' for the two files above
 //   meta.json            run information and totals
 //   KeyFrameTrajectory.txt, FrameTrajectory_euroc.txt   ORB-SLAM3's own savers (current / largest map)
+// With --refine (post-processing, default off), after all files above are written: every frame is refined
+// against the final map (System::RefineFramePoses). Adds traj_refined.txt + traj_refined_maps.csv, appends
+// the refine columns to poses_per_image.csv and a "refinement" block to meta.json. Without --refine the
+// outputs are exactly those above.
 
 #include<iostream>
 #include<algorithm>
@@ -49,6 +54,7 @@
 #include<opencv2/core/core.hpp>
 
 #include<System.h>
+#include<FrameRefiner.h>
 
 using namespace std;
 
@@ -78,8 +84,9 @@ static bool MakeDirs(const string &dir);
 static string StateName(int s);
 static string IsoTime(time_t t);
 static string JsonStr(const string &s);
+static bool Fnv1a64File(const string &file, string &hex);
 
-static void WriteRow(ofstream &f, const Row &r, const vector<FrameEntry> &frames)
+static void WriteRow(ofstream &f, const Row &r, const vector<FrameEntry> &frames, const string &suffix = string())
 {
     const ORB_SLAM3::System::FrameInfo &I = r.info;
     auto cnt = [](int v) { return v < 0 ? string() : to_string(v); };
@@ -93,7 +100,7 @@ static void WriteRow(ofstream &f, const Row &r, const vector<FrameEntry> &frames
     }
     f << "," << (r.isKF ? 1 : 0) << "," << I.nFeatures << "," << cnt(I.lmMatches) << "," << cnt(I.lmInliers) << ","
       << ((I.f2fMethod >= 0 && I.f2fMethod <= 2) ? method[I.f2fMethod] : "") << ","
-      << cnt(I.f2fMatches) << "," << cnt(I.f2fInliers) << "," << setprecision(3) << r.trackMs << "," << r.events << "\n";
+      << cnt(I.f2fMatches) << "," << cnt(I.f2fInliers) << "," << setprecision(3) << r.trackMs << "," << r.events << suffix << "\n";
 }
 
 int main(int argc, char **argv)
@@ -101,6 +108,8 @@ int main(int argc, char **argv)
     // ------------------------------------------------------------------ arguments
     string vocab, settings, seqDir, tsFile, outDir = ".";
     bool useViewer = true;
+    bool refine = false;
+    ORB_SLAM3::RefineOptions refineOpt;
     if (argc == 4 && strncmp(argv[1], "--", 2) != 0)
     {
         vocab = argv[1]; settings = argv[2]; seqDir = argv[3];
@@ -120,6 +129,9 @@ int main(int argc, char **argv)
             else if (a == "--timestamps") next(tsFile);
             else if (a == "--output_dir") next(outDir);
             else if (a == "--no_viewer") useViewer = false;
+            else if (a == "--refine") refine = true;
+            else if (a == "--refine_min_inliers") { string v; next(v); refineOpt.minInliers = atoi(v.c_str()); }
+            else if (a == "--refine_max_kf_gap_s") { string v; next(v); refineOpt.maxKFGapS = atof(v.c_str()); }
             else { cerr << "unknown argument " << a << endl; return 1; }
         }
     }
@@ -127,6 +139,7 @@ int main(int argc, char **argv)
     {
         cerr << endl << "Usage: ./mono_tum --vocab ORBvoc.txt --settings settings.yaml --sequence_dir DIR"
              << " --output_dir DIR [--timestamps DIR/rgb.txt] [--no_viewer]" << endl
+             << "       [--refine [--refine_min_inliers N] [--refine_max_kf_gap_s S]]" << endl
              << "       ./mono_tum path_to_vocabulary path_to_settings path_to_sequence" << endl;
         return 1;
     }
@@ -177,6 +190,7 @@ int main(int argc, char **argv)
     bool first = true;
     set<long unsigned int> mapsSeen;
     int nValid = 0, nKF = 0;
+    vector<Row> allRows;   // --refine only: rows as written, to append the refine columns later
 
     // Main loop
     cv::Mat im;
@@ -274,6 +288,8 @@ int main(int argc, char **argv)
         {
             for (const Row &o : pending)
                 WriteRow(fCsv, o, frames);
+            if (refine)
+                allRows.insert(allRows.end(), pending.begin(), pending.end());
             pending.clear();
             fCsv.flush();
         }
@@ -291,6 +307,8 @@ int main(int argc, char **argv)
     }
     for (const Row &o : pending)
         WriteRow(fCsv, o, frames);
+    if (refine)
+        allRows.insert(allRows.end(), pending.begin(), pending.end());
     fCsv.close();
 
     // Stop all threads
@@ -350,10 +368,154 @@ int main(int argc, char **argv)
           << "}\n";
     fMeta.close();
 
+    if (refine)
+    {
+        // ---------------------------------------------------------- a-posteriori refinement (post-processing)
+        // Every file above is complete. Checksums of them now, for checking that the refinement leaves them
+        // unchanged (poses_per_image.csv: only columns appended; meta.json: only the "refinement" block).
+        cout << endl << "-------" << endl << "Refinement (post-processing)" << endl;
+        auto r0 = chrono::steady_clock::now();
+        const vector<string> existing = {"poses_per_image.csv", "traj_final.txt", "traj_final_maps.csv",
+                                         "traj_kf.txt", "traj_kf_maps.csv", "KeyFrameTrajectory.txt",
+                                         "FrameTrajectory_euroc.txt", "meta.json"};
+        vector<pair<string, string> > hashes;
+        for (const string &f : existing)
+        {
+            string h;
+            if (Fnv1a64File(out + f, h))
+                hashes.push_back(make_pair(f, h));
+        }
+
+        using TS = ORB_SLAM3::Tracking;
+        vector<ORB_SLAM3::RefineFrameInput> in(nImages);
+        for (const Row &r : allRows)
+        {
+            ORB_SLAM3::RefineFrameInput &e = in[r.idx];
+            e.t = frames[r.idx].t;
+            e.imagePath = seqDir + "/" + frames[r.idx].file;
+            e.tracked = r.valid && r.state != TS::LOST;
+            e.newMap = r.events.find("new_map:") != string::npos;
+        }
+        vector<ORB_SLAM3::RefineResult> res = SLAM.RefineFramePoses(in, refineOpt);
+
+        map<string, int> counts = {{"ok", 0}, {"one_sided", 0}, {"cross_map", 0}, {"failed", 0}, {"skipped", 0}};
+        ofstream fR((out + "traj_refined.txt").c_str()), fRM((out + "traj_refined_maps.csv").c_str());
+        fR << fixed;
+        fRM << fixed << "timestamp,map_id\n";
+        vector<string> suffix(nImages);
+        for (int i = 0; i < nImages; i++)
+        {
+            const ORB_SLAM3::RefineResult &R = res[i];
+            counts[ORB_SLAM3::RefineStatusName(R.status)]++;
+            ostringstream s;
+            s << fixed;
+            Eigen::Vector3f t = R.Twc.translation();
+            Eigen::Quaternionf q = R.Twc.unit_quaternion();
+            float p[7] = {t(0), t(1), t(2), q.x(), q.y(), q.z(), q.w()};
+            for (int k = 0; k < 7; k++)
+            {
+                if (R.hasPose) s << "," << setprecision(9) << p[k];
+                else s << ",nan";
+            }
+            s << "," << (R.hasPose ? to_string(R.mapId) : string()) << "," << ORB_SLAM3::RefineStatusName(R.status)
+              << "," << (R.nMatches >= 0 ? to_string(R.nMatches) : string())
+              << "," << (R.nInliers >= 0 ? to_string(R.nInliers) : string());
+            if (R.hasPose)
+                s << "," << setprecision(3) << R.reprojRmsePx << "," << setprecision(6) << R.deltaTrans << ","
+                  << setprecision(4) << R.deltaRotDeg;
+            else
+                s << ",nan,nan,nan";
+            suffix[i] = s.str();
+            if (R.hasPose)
+            {
+                fR << setprecision(9) << frames[i].t << " " << p[0] << " " << p[1] << " " << p[2] << " "
+                   << p[3] << " " << p[4] << " " << p[5] << " " << p[6] << "\n";
+                fRM << setprecision(9) << frames[i].t << "," << R.mapId << "\n";
+            }
+        }
+        fR.close();
+        fRM.close();
+
+        // poses_per_image.csv again, the same rows with the refine columns appended
+        {
+            const string tmp = out + "poses_per_image.csv.tmp";
+            ofstream f(tmp.c_str());
+            f << fixed
+              << "frame_idx,image_file,timestamp,state,map_id,pose_valid,tx,ty,tz,qx,qy,qz,qw,is_keyframe,"
+                 "n_features,n_matches,n_inliers,f2f_method,n_matches_f2f,n_inliers_f2f,track_time_ms,events,"
+                 "tx_refined,ty_refined,tz_refined,qx_refined,qy_refined,qz_refined,qw_refined,refined_map_id,"
+                 "refine_status,refine_n_matches,refine_n_inliers,refine_reproj_rmse_px,refine_delta_trans,"
+                 "refine_delta_rot_deg\n";
+            for (const Row &r : allRows)
+                WriteRow(f, r, frames, suffix[r.idx]);
+            f.close();
+            rename(tmp.c_str(), (out + "poses_per_image.csv").c_str());
+        }
+
+        // meta.json: the same text, plus a "refinement" block before the closing brace
+        double rt = chrono::duration_cast<chrono::duration<double> >(chrono::steady_clock::now() - r0).count();
+        string metaText;
+        {
+            ifstream f((out + "meta.json").c_str());
+            stringstream ss;
+            ss << f.rdbuf();
+            metaText = ss.str();
+        }
+        size_t close = metaText.rfind("\n}");
+        ostringstream b;
+        b << fixed << setprecision(3)
+          << ",\n  \"refinement\": {\n"
+          << "    \"method\": \"re-extract ORB, SearchByProjection on the local map of the bracketing keyframes, PoseOptimization (2 passes)\",\n"
+          << "    \"settings\": {\"min_inliers\": " << refineOpt.minInliers << ", \"max_kf_gap_s\": " << refineOpt.maxKFGapS
+          << ", \"n_covisibles\": " << refineOpt.nCovisibles << ", \"search_th\": [" << refineOpt.thCoarse << ", "
+          << refineOpt.thFine << "]},\n"
+          << "    \"counts\": {";
+        const char *order[] = {"ok", "one_sided", "cross_map", "failed", "skipped"};
+        for (int k = 0; k < 5; k++)
+            b << (k ? ", " : "") << "\"" << order[k] << "\": " << counts[order[k]];
+        b << "},\n"
+          << "    \"n_refined\": " << counts["ok"] + counts["one_sided"] + counts["cross_map"] << ",\n"
+          << "    \"runtime_s\": " << rt << ",\n"
+          << "    \"existing_files_fnv1a64\": {";
+        for (size_t k = 0; k < hashes.size(); k++)
+            b << (k ? ", " : "") << JsonStr(hashes[k].first) << ": " << JsonStr(hashes[k].second);
+        b << "}\n  }";
+        if (close != string::npos)
+        {
+            ofstream f((out + "meta.json").c_str());
+            f << metaText.substr(0, close) << b.str() << metaText.substr(close);
+        }
+        cout << "refined: " << counts["ok"] + counts["one_sided"] + counts["cross_map"] << " (ok " << counts["ok"]
+             << ", one_sided " << counts["one_sided"] << ", cross_map " << counts["cross_map"] << "), failed "
+             << counts["failed"] << ", skipped " << counts["skipped"] << ", " << rt << " s" << endl;
+    }
+
     // System::Shutdown() does not join the SLAM and viewer threads. Returning from main would destroy
     // objects (e.g. Qt) they still use and can segfault, so exit without teardown. All files are closed.
     cout.flush();
     _Exit(0);
+}
+
+// FNV-1a 64-bit checksum of a file's bytes, as 16 hex digits.
+static bool Fnv1a64File(const string &file, string &hex)
+{
+    ifstream f(file.c_str(), ios::binary);
+    if (!f.is_open())
+        return false;
+    uint64_t h = 0xcbf29ce484222325ULL;   // FNV-1a 64 offset basis
+    char buf[65536];
+    while (f.read(buf, sizeof(buf)) || f.gcount() > 0)
+    {
+        for (streamsize i = 0; i < f.gcount(); i++)
+        {
+            h ^= static_cast<unsigned char>(buf[i]);
+            h *= 0x100000001b3ULL;            // FNV-1a 64 prime
+        }
+    }
+    ostringstream s;
+    s << std::hex << setw(16) << setfill('0') << h;
+    hex = s.str();
+    return true;
 }
 
 // Frame list 'timestamp filename' (TUM rgb.txt); lines starting with '#' and empty lines are skipped.
