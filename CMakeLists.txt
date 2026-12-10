@@ -56,6 +56,7 @@ set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${PROJECT_SOURCE_DIR}/lib)
 add_library(${PROJECT_NAME} SHARED
 src/System.cc
 src/Tracking.cc
+src/FrameRefiner.cc
 src/LocalMapping.cc
 src/LoopClosing.cc
 src/ORBextractor.cc
@@ -84,6 +85,7 @@ src/Config.cc
 src/Settings.cc
 include/System.h
 include/Tracking.h
+include/FrameRefiner.h
 include/LocalMapping.h
 include/LoopClosing.h
 include/ORBextractor.h

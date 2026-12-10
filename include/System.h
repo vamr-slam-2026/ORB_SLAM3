@@ -39,6 +39,7 @@
 #include "Viewer.h"
 #include "ImuTypes.h"
 #include "Settings.h"
+#include "FrameRefiner.h"
 
 
 namespace ORB_SLAM3
@@ -200,6 +201,10 @@ public:
     // per written pose, in the same order. Call after Shutdown().
     void SaveTrajectoryAllMaps(const string &trajFile, const string &mapsFile);
     void SaveKeyFrameTrajectoryAllMaps(const string &trajFile, const string &mapsFile);
+
+    // vamr post-processing: refine the pose of every frame against the final map (FrameRefiner.h).
+    // Call after Shutdown() and after the trajectories are saved; keyframes and map points are only read.
+    std::vector<RefineResult> RefineFramePoses(const std::vector<RefineFrameInput> &frames, const RefineOptions &opt);
 
     // For debugging
     double GetTimeFromIMUInit();

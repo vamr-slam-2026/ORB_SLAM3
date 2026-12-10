@@ -1667,6 +1667,13 @@ void System::SaveTrajectoryAllMaps(const string &trajFile, const string &mapsFil
     cout << n << " poses saved" << endl;
 }
 
+std::vector<RefineResult> System::RefineFramePoses(const std::vector<RefineFrameInput> &frames, const RefineOptions &opt)
+{
+    cout << endl << "Refining frame poses against the final map (" << frames.size() << " images) ..." << endl;
+    FrameRefiner refiner(mpTracker, mpAtlas, mpLocalMapper, mpTracker->GetImageScale());
+    return refiner.Run(frames, opt);
+}
+
 void System::SaveKeyFrameTrajectoryAllMaps(const string &trajFile, const string &mapsFile)
 {
     cout << endl << "Saving keyframe trajectory of all maps to " << trajFile << " ..." << endl;

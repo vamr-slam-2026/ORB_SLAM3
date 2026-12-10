@@ -56,6 +56,7 @@ class Settings;
 
 class Tracking
 {  
+    friend class FrameRefiner;  // vamr post-processing: read-only access after the run
 
 public:
     EIGEN_MAKE_ALIGNED_OPERATOR_NEW
