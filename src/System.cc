@@ -21,6 +21,8 @@
 #include "System.h"
 #include "Converter.h"
 #include <thread>
+#include <chrono>
+#include <functional>
 #include <pangolin/pangolin.h>
 #include <iomanip>
 #include <openssl/md5.h>
@@ -521,8 +523,27 @@ void System::Shutdown()
 
     cout << "Shutdown" << endl;
 
-    mpLocalMapper->RequestFinish();
+    // vamr fork: wait until loop closing (incl. a running global BA) and then local mapping have
+    // finished, so the saved trajectories contain their last results. Loop closing first: a loop
+    // correction or GBA asks local mapping to stop and waits for it, which a finished local mapper
+    // never does. Upstream requested both at once and did not wait (loop below commented out).
+    const auto waitFor = [](const char* what, const std::function<bool()>& done)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!done())
+        {
+            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(600))
+            {
+                cerr << "Shutdown: " << what << " did not finish within 600 s, continuing" << endl;
+                return;
+            }
+            usleep(5000);
+        }
+    };
     mpLoopCloser->RequestFinish();
+    waitFor("loop closing", [this] { return mpLoopCloser->isFinished() && !mpLoopCloser->isRunningGBA(); });
+    mpLocalMapper->RequestFinish();
+    waitFor("local mapping", [this] { return mpLocalMapper->isFinished(); });
     /*if(mpViewer)
     {
         mpViewer->RequestFinish();
