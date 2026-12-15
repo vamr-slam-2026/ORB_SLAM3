@@ -30,6 +30,7 @@
 #include "LocalMapping.h"
 #include "LoopClosing.h"
 #include "Frame.h"
+#include "KeypointSnapshot.h"
 #include "ORBVocabulary.h"
 #include "KeyFrameDatabase.h"
 #include "ORBextractor.h"
@@ -145,6 +146,13 @@ public:
     };
     FrameStats mFrameStats;
     std::atomic<int> mnResets{0};
+
+    // vamr instrumentation: keypoints of the current frame as tracking leaves them (KeypointSnapshot.h), recorded
+    // just before the FrameDrawer update (what ORB-SLAM3's own viewer shows; outliers not yet removed) and after a
+    // monocular initialisation attempt. Only if mbRecordKeypoints (default off); never read by ORB-SLAM3 itself.
+    bool mbRecordKeypoints = false;
+    KeypointSnapshot mKeypoints;
+    void RecordKeypoints();
 
     // Input sensor
     int mSensor;

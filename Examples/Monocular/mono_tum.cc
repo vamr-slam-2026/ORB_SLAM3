@@ -20,7 +20,7 @@
 //
 //   mono_tum --vocab ORBvoc.txt --settings orbslam3.yaml --sequence_dir <dir> --output_dir <dir>
 //            [--timestamps <dir>/rgb.txt] [--no_viewer]
-//            [--refine [--refine_min_inliers 30] [--refine_max_kf_gap_s 2.0]]
+//            [--refine [--refine_min_inliers 30] [--refine_max_kf_gap_s 2.0]] [--dump_keypoints]
 //   mono_tum ORBvoc.txt orbslam3.yaml <dir>          (legacy form: output to the current directory)
 //
 // Tracking is unchanged: every image is passed once to System::TrackMonocular, at the dataset's frame
@@ -35,6 +35,13 @@
 // against the final map (System::RefineFramePoses). Adds traj_refined.txt + traj_refined_maps.csv, appends
 // the refine columns to poses_per_image.csv and a "refinement" block to meta.json. Without --refine the
 // outputs are exactly those above.
+// With --dump_keypoints (default off) also keypoints.bin: the ORB keypoints of every input image with their
+// tracking status (Tracking::RecordKeypoints, what ORB-SLAM3's viewer shows), little-endian:
+//   header   char[4] "VKP1", int32 coordinate scale S (= 8: coordinates in 1/8 px)
+//   per image int32 frame_idx (row of rgb.txt), int32 n (-1: no record for this image),
+//             then n x uint16 round(x*S), n x uint16 round(y*S), n x uint8 octave, n x uint8 status
+//             status: 0 unmatched, 1 map-point inlier, 2 outlier, 3 temporary point, 4 initialisation match
+// Coordinates in the input image (before GetImageScale resizing). Tracking itself is unchanged.
 
 #include<iostream>
 #include<algorithm>
@@ -109,6 +116,7 @@ int main(int argc, char **argv)
     string vocab, settings, seqDir, tsFile, outDir = ".";
     bool useViewer = true;
     bool refine = false;
+    bool dumpKeypoints = false;
     ORB_SLAM3::RefineOptions refineOpt;
     if (argc == 4 && strncmp(argv[1], "--", 2) != 0)
     {
@@ -130,6 +138,7 @@ int main(int argc, char **argv)
             else if (a == "--output_dir") next(outDir);
             else if (a == "--no_viewer") useViewer = false;
             else if (a == "--refine") refine = true;
+            else if (a == "--dump_keypoints") dumpKeypoints = true;
             else if (a == "--refine_min_inliers") { string v; next(v); refineOpt.minInliers = atoi(v.c_str()); }
             else if (a == "--refine_max_kf_gap_s") { string v; next(v); refineOpt.maxKFGapS = atof(v.c_str()); }
             else { cerr << "unknown argument " << a << endl; return 1; }
@@ -139,7 +148,7 @@ int main(int argc, char **argv)
     {
         cerr << endl << "Usage: ./mono_tum --vocab ORBvoc.txt --settings settings.yaml --sequence_dir DIR"
              << " --output_dir DIR [--timestamps DIR/rgb.txt] [--no_viewer]" << endl
-             << "       [--refine [--refine_min_inliers N] [--refine_max_kf_gap_s S]]" << endl
+             << "       [--refine [--refine_min_inliers N] [--refine_max_kf_gap_s S]] [--dump_keypoints]" << endl
              << "       ./mono_tum path_to_vocabulary path_to_settings path_to_sequence" << endl;
         return 1;
     }
@@ -168,6 +177,18 @@ int main(int argc, char **argv)
     // Without viewer no Pangolin window or viewer thread is created.
     ORB_SLAM3::System SLAM(vocab, settings, ORB_SLAM3::System::MONOCULAR, useViewer);
     float imageScale = SLAM.GetImageScale();
+
+    // --dump_keypoints: per-image keypoint records (format above)
+    const int32_t kpScale = 8;
+    ofstream fKp;
+    if (dumpKeypoints)
+    {
+        SLAM.SetRecordKeypoints(true);
+        fKp.open((out + "keypoints.bin").c_str(), ios::binary);
+        fKp.write("VKP1", 4);
+        fKp.write(reinterpret_cast<const char*>(&kpScale), sizeof(kpScale));
+    }
+    vector<uint16_t> kpX, kpY;
 
     // Vector for tracking time statistics
     vector<float> vTimesTrack;
@@ -225,6 +246,26 @@ int main(int argc, char **argv)
 
         // ---------------------------------------------------------- per-frame record (read-only)
         ORB_SLAM3::System::FrameInfo I = SLAM.GetLastFrameInfo();
+        if (dumpKeypoints)
+        {
+            const ORB_SLAM3::KeypointSnapshot *K = SLAM.GetLastFrameKeypoints();
+            int32_t idx = ni, n = K ? (int32_t)K->x.size() : -1;
+            fKp.write(reinterpret_cast<const char*>(&idx), sizeof(idx));
+            fKp.write(reinterpret_cast<const char*>(&n), sizeof(n));
+            if (n > 0)
+            {
+                kpX.resize(n); kpY.resize(n);
+                for (int k = 0; k < n; k++)
+                {
+                    kpX[k] = (uint16_t)std::min(65535.f, std::max(0.f, std::round(K->x[k] / imageScale * kpScale)));
+                    kpY[k] = (uint16_t)std::min(65535.f, std::max(0.f, std::round(K->y[k] / imageScale * kpScale)));
+                }
+                fKp.write(reinterpret_cast<const char*>(kpX.data()), n * sizeof(uint16_t));
+                fKp.write(reinterpret_cast<const char*>(kpY.data()), n * sizeof(uint16_t));
+                fKp.write(reinterpret_cast<const char*>(K->octave.data()), n);
+                fKp.write(reinterpret_cast<const char*>(K->status.data()), n);
+            }
+        }
         Row r;
         r.idx = ni;
         r.frameId = I.frameId;
@@ -310,6 +351,8 @@ int main(int argc, char **argv)
     if (refine)
         allRows.insert(allRows.end(), pending.begin(), pending.end());
     fCsv.close();
+    if (dumpKeypoints)
+        fKp.close();
 
     // Stop all threads
     SLAM.Shutdown();

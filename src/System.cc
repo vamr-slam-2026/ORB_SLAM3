@@ -1573,6 +1573,17 @@ string System::CalculateCheckSum(string filename, int type)
 }
 
 // ------------------------------------------------------------------ vamr instrumentation (read-only)
+void System::SetRecordKeypoints(bool on)
+{
+    mpTracker->mbRecordKeypoints = on;
+}
+
+const KeypointSnapshot* System::GetLastFrameKeypoints()
+{
+    const KeypointSnapshot &K = mpTracker->mKeypoints;
+    return (K.valid && K.frameId == mpTracker->mCurrentFrame.mnId) ? &K : nullptr;
+}
+
 System::FrameInfo System::GetLastFrameInfo()
 {
     FrameInfo info;

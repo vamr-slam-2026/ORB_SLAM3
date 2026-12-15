@@ -1794,6 +1794,7 @@ void Tracking::ResetFrameIMU()
 void Tracking::Track()
 {
     mFrameStats = FrameStats(); mFrameStats.frameId = mCurrentFrame.mnId;  // vamr instrumentation (write-only)
+    mKeypoints.valid = false;                                                 // vamr instrumentation (write-only)
 
     if (bStepByStep)
     {
@@ -1909,6 +1910,7 @@ void Tracking::Track()
         }
 
         //mpFrameDrawer->Update(this);
+        if(mbRecordKeypoints) RecordKeypoints();  // vamr instrumentation (write-only)
 
         if(mState!=OK) // If rightly initialized, mState=OK
         {
@@ -2199,6 +2201,7 @@ void Tracking::Track()
 #endif
 
         // Update drawer
+        if(mbRecordKeypoints) RecordKeypoints();  // vamr instrumentation (write-only)
         mpFrameDrawer->Update(this);
         if(mCurrentFrame.isSet())
             mpMapDrawer->SetCurrentCameraPose(mCurrentFrame.GetPose());
@@ -4131,5 +4134,38 @@ void Tracking::Release()
     mbStopRequested = false;
 }
 #endif
+
+// ------------------------------------------------------------------ vamr instrumentation (write-only)
+void Tracking::RecordKeypoints()
+{
+    const Frame &F = mCurrentFrame;
+    KeypointSnapshot &K = mKeypoints;
+    const int N = F.N;
+    K.frameId = F.mnId;
+    K.valid = true;
+    K.x.resize(N); K.y.resize(N); K.octave.resize(N); K.status.assign(N, KP_UNMATCHED);
+    std::vector<bool> init(N, false);
+    if(mState==NOT_INITIALIZED)
+        for(size_t i=0; i<mvIniMatches.size(); i++)
+            if(mvIniMatches[i]>=0 && mvIniMatches[i]<N)
+                init[mvIniMatches[i]] = true;
+    for(int i=0; i<N; i++)
+    {
+        const cv::KeyPoint &kp = F.mvKeys[i];
+        K.x[i] = kp.pt.x;
+        K.y[i] = kp.pt.y;
+        K.octave[i] = (unsigned char) std::max(0, std::min(255, kp.octave));
+        MapPoint* pMP = i < (int)F.mvpMapPoints.size() ? F.mvpMapPoints[i] : static_cast<MapPoint*>(NULL);
+        if(pMP)
+        {
+            if(i < (int)F.mvbOutlier.size() && F.mvbOutlier[i])
+                K.status[i] = KP_OUTLIER;
+            else
+                K.status[i] = pMP->Observations()>0 ? KP_INLIER : KP_TEMPORARY;
+        }
+        else if(init[i])
+            K.status[i] = KP_INIT_MATCH;
+    }
+}
 
 } //namespace ORB_SLAM

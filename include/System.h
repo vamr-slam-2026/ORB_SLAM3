@@ -29,6 +29,7 @@
 #include<opencv2/core/core.hpp>
 
 #include "Tracking.h"
+#include "KeypointSnapshot.h"
 #include "FrameDrawer.h"
 #include "MapDrawer.h"
 #include "Atlas.h"
@@ -194,6 +195,12 @@ public:
         int nLoops = 0, nMerges = 0, nResets = 0; // cumulative counters
     };
     FrameInfo GetLastFrameInfo();
+
+    // vamr instrumentation: per-keypoint record of each tracked frame (KeypointSnapshot.h), off by default.
+    // GetLastFrameKeypoints: the record of the frame of the last Track* call, nullptr if that frame has none
+    // (recording off, or the frame returned before the record point). Same thread as Track*.
+    void SetRecordKeypoints(bool on);
+    const KeypointSnapshot* GetLastFrameKeypoints();
 
     // vamr: like SaveTrajectoryEuRoC / SaveKeyFrameTrajectoryTUM, but for every map of the Atlas
     // (not only the largest / the current one). TUM format, seconds, Twc. Each map is expressed relative
